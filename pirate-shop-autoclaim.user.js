@@ -3,6 +3,9 @@
 // @namespace    mrhakans.pirateshop
 // @version      2.1
 // @description  Claims every FREE item in the Item Shop while Pirate Shop Access is active. Live dashboard on the Item Shop, work happens in a background tab.
+// @homepageURL  https://github.com/MrHakan/fortnite-pirate-shop-autoclaim
+// @updateURL    https://raw.githubusercontent.com/MrHakan/fortnite-pirate-shop-autoclaim/main/pirate-shop-autoclaim.user.js
+// @downloadURL  https://raw.githubusercontent.com/MrHakan/fortnite-pirate-shop-autoclaim/main/pirate-shop-autoclaim.user.js
 // @match        https://www.fortnite.com/*
 // @grant        GM_getValue
 // @grant        GM_setValue

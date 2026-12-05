@@ -25,7 +25,7 @@ A rare token from the Fortnite *Treasure Hunters* event. Once activated, it make
 ## Install
 
 1. Install [Tampermonkey](https://www.tampermonkey.net/) for your browser.
-2. Open [`pirate-shop-autoclaim.user.js`](pirate-shop-autoclaim.user.js), click **Raw**, and Tampermonkey will offer to install it.
+2. **[Click here to install](https://raw.githubusercontent.com/MrHakan/fortnite-pirate-shop-autoclaim/main/pirate-shop-autoclaim.user.js)**. Tampermonkey opens an install page; new versions are picked up automatically.
 3. Log in on [fortnite.com](https://www.fortnite.com/item-shop) with your Pirate Shop Access active.
 
 ## Usage
