@@ -6,17 +6,20 @@ A Tampermonkey userscript that claims **every free item in the Fortnite Item Sho
 
 ## Features
 
-- **Full shop scan:** scrolls the Item Shop quickly, then also scans every **VIEW ALL** page (Jam Tracks etc.).
-- **Skips what you already own:** only items marked **FREE** go into the queue.
-- **Background worker tab:** claiming happens in a separate tab while you watch the dashboard on the Item Shop.
-- **Clicks through dialogs:** handles the Purchase button and the "lyrics not suitable for all audiences" warning (Continue), and never presses Cancel, Gift, Wishlist or Buy V-Bucks.
+- **Fast mode (new in v3):** reads the shop straight from fortnite.com's own data and claims through the same request the Confirm button sends. A full shop takes seconds, with no item pages and no extra tabs.
+- **Bundles first:** bundles are claimed before anything else (biggest first). The shop is then checked again, and items you already got from a bundle are skipped instead of being claimed one by one.
+- **Never spends V-Bucks:** every claim is sent with an expected price of **0**, so the server refuses anything that isn't actually free. Your V-Bucks balance is checked before, between and after the run, and the run stops if it ever goes down.
+- **Account checks:** tells you when you're signed out or the account has no active Pirate Shop Access token, and buys nothing.
+- **Full shop coverage:** includes the **VIEW ALL** pages (Jam Tracks etc.). Items you already own are skipped.
+- **Classic mode fallback:** if the shop data can't be read, the script switches to the old behaviour automatically: it opens each item in a background worker tab and clicks Purchase (bundles first there too), handling the lyrics warning and never pressing Cancel, Gift, Wishlist or Buy V-Bucks.
 - **Live dashboard:**
   - centered glass panel with the page blurred behind it
   - animated `0 / N ITEMS CLAIMED` counter and progress bar
-  - item thumbnails that pop in as they are found, with a ✓ / ! badge per item
-  - Found / Remaining / Already owned / Failed / ETA stats
+  - item thumbnails with a BUNDLE tag, a ✓ / ! badge per item and an orange ✓ for items that came with a bundle
+  - Found / Remaining / Already owned / Via bundles / Failed / ETA / V-Bucks stats
+  - the corner button shows how many free items are still unclaimed
 - **Sounds:** a short blip per claimed item and a chime + confetti when finished. The **Only sound when finished** toggle mutes the per-item blip.
-- **Resumable:** progress is saved, so a reload continues where it stopped. Press **Run again** to retry anything that failed.
+- **Run again** retries anything that failed or was interrupted.
 
 ## What is Pirate Shop Access?
 
@@ -32,7 +35,8 @@ A rare token from the Fortnite *Treasure Hunters* event. Once activated, it make
 
 1. Go to **fortnite.com/item-shop**.
 2. Click **☠ Auto-Claim** (bottom-right corner) and press **Start**.
-3. Keep the worker tab open and watch the dashboard. You can minimize the panel with ✕; the corner button shows live progress.
+3. Watch the dashboard. In fast mode everything happens in the Item Shop tab; in classic mode keep the worker tab open. You can minimize the panel with ✕; the corner button shows live progress.
+4. When it's done, reload the Item Shop to see everything as owned.
 
 ## Settings
 
@@ -40,7 +44,11 @@ Settings are at the top of the script (`CFG`):
 
 | Setting | Default | Description |
 |---|---|---|
-| `workerTabActive` | `false` | Open the worker tab in the foreground. Turn this on if the background tab stalls. |
+| `mode` | `'auto'` | `'auto'` uses fast mode and falls back to classic, `'fast'` or `'classic'` forces one. |
+| `concurrency` | `4` | Fast mode: how many single items are claimed in parallel. |
+| `bundleConcurrency` | `1` | Fast mode: bundles are claimed one at a time so they never overlap. |
+| `claimRetries` | `4` | Fast mode: attempts per item when the server is busy or rate-limits. |
+| `workerTabActive` | `false` | Classic mode: open the worker tab in the foreground. Turn this on if the background tab stalls. |
 | `scanStep` / `scanDelay` | `1.5` / `220` | Scan speed. Lower the step or raise the delay if items are missed. |
 | `claimTexts` / `confirmTexts` | … | Button labels the script will click. |
 | `blockTexts` | … | Buttons the script will never click. |
@@ -48,7 +56,7 @@ Settings are at the top of the script (`CFG`):
 
 ## Disclaimer
 
-This is an unofficial fan project and is not affiliated with or endorsed by Epic Games. Fortnite is a trademark of Epic Games, Inc. The script only clicks buttons on your own account's web page, but automating the website may be against Epic's terms, so use it at your own risk.
+This is an unofficial fan project and is not affiliated with or endorsed by Epic Games. Fortnite is a trademark of Epic Games, Inc. The script only acts on your own account through the official web shop, but automating the website may be against Epic's terms, so use it at your own risk.
 
 ## License
 

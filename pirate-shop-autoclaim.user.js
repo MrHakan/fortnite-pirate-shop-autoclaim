@@ -1,8 +1,8 @@
 // ==UserScript==
 // @name         Fortnite Pirate Shop Auto-Claim
 // @namespace    mrhakans.pirateshop
-// @version      2.1
-// @description  Claims every FREE item in the Item Shop while Pirate Shop Access is active. Live dashboard on the Item Shop, work happens in a background tab.
+// @version      3.0
+// @description  Claims every FREE item in the Item Shop while Pirate Shop Access is active. Bundles first, never spends V-Bucks, live dashboard on the Item Shop.
 // @homepageURL  https://github.com/MrHakan/fortnite-pirate-shop-autoclaim
 // @updateURL    https://raw.githubusercontent.com/MrHakan/fortnite-pirate-shop-autoclaim/main/pirate-shop-autoclaim.user.js
 // @downloadURL  https://raw.githubusercontent.com/MrHakan/fortnite-pirate-shop-autoclaim/main/pirate-shop-autoclaim.user.js
@@ -20,6 +20,14 @@
 
   // ================= SETTINGS =================
   const CFG = {
+    // 'auto'    = fast mode, falls back to classic if the shop data can't be read
+    // 'fast'    = claim straight through the shop's own purchase endpoint (seconds, no tabs)
+    // 'classic' = open every item page in a worker tab and click the buttons
+    mode: 'auto',
+    concurrency: 4,        // fast mode: parallel claims for single items
+    bundleConcurrency: 1,  // fast mode: bundles are claimed one by one so they never overlap
+    claimRetries: 4,       // fast mode: attempts per item on throttling / server errors
+    // classic mode
     claimTexts: ['purchase', 'claim', 'get for free', 'get free', 'buy now', 'buy', 'free', 'get'],
     confirmTexts: ['continue', 'proceed', 'confirm', 'purchase', 'claim', 'buy', 'yes', 'ok'],
     blockTexts: ['gift', 'wishlist', 'share', 'v-bucks', 'get fortnite', 'view offer', 'about', 'cancel', 'close', 'refund'],
@@ -52,9 +60,10 @@
 
   // ---------- shared state (synced between tabs) ----------
   const fresh = () => ({
-    runId: Date.now(), phase: 'idle', items: {}, order: [], categories: [], catIndex: 0,
-    queue: [], current: null, total: 0, processed: 0, claimStart: 0, navTries: 0,
-    startedAt: 0, finishedAt: 0, log: [],
+    runId: Date.now(), mode: 'classic', phase: 'idle', stage: '', notice: '', beat: 0,
+    items: {}, order: [], categories: [], catIndex: 0,
+    queue: [], current: null, total: 0, processed: 0, claimStart: 0, navTries: 0, bundlesClaimed: 0,
+    balance: { start: null, end: null }, startedAt: 0, finishedAt: 0, log: [],
   });
   const load = () => GM_getValue(KEY, null) || fresh();
   const save = s => GM_setValue(KEY, s);
@@ -90,7 +99,8 @@
       const img = card.querySelector('img');
       const name = picked || (img && img.alt) || a.getAttribute('aria-label') || 'Item';
       const src = img ? (img.currentSrc || img.src || img.getAttribute('data-src') || '') : '';
-      out.push({ url: a.href.split('#')[0], name, img: src.startsWith('data:') ? '' : src, status });
+      const bundle = /\bBUNDLE\b/.test(up) || /bundle/i.test(norm(a.href));
+      out.push({ url: a.href.split('#')[0], name, img: src.startsWith('data:') ? '' : src, status, bundle });
     });
     return out;
   }
@@ -107,6 +117,7 @@
       const ex = s.items[k];
       if (!ex) { s.items[k] = { ...c, key: k }; s.order.push(k); continue; }
       if (!ex.img && c.img) ex.img = c.img;
+      if (c.bundle) ex.bundle = true;
       if (ex.status === 'other' && c.status !== 'other') ex.status = c.status;
       if (ex.status === 'free' && c.status === 'owned') ex.status = 'owned';
     }
@@ -130,12 +141,16 @@
     window.scrollTo(0, 0);
   }
 
+  // bundles go first: once a bundle is claimed, its items show as OWNED and are skipped quickly
   function buildQueue(s) {
-    s.queue = s.order.filter(k => s.items[k].status === 'free');
+    const free = s.order.filter(k => s.items[k].status === 'free');
+    const bundles = free.filter(k => s.items[k].bundle);
+    s.queue = [...bundles, ...free.filter(k => !s.items[k].bundle)];
     s.total = s.queue.length;
     s.processed = 0;
     s.claimStart = Date.now();
-    addLog(s, `Scan complete: ${s.order.length} items found, ${s.total} to claim.`);
+    s.stage = bundles.length ? 'bundles' : 'items';
+    addLog(s, `Scan complete: ${s.order.length} items found, ${s.total} to claim (${bundles.length} bundle(s) first).`);
   }
 
   // ---------- buttons ----------
@@ -159,6 +174,194 @@
   const pageOwned = () => /\bOWNED\b/i.test(((document.querySelector('main') || document.body).innerText || '').slice(0, 1500));
 
   // =====================================================
+  //            FAST MODE: the shop's own data API
+  // =====================================================
+  // fortnite.com is a React Router app. Every page has a "<path>.data" twin that returns the
+  // loader data as a flat turbo-stream table, and the Purchase button posts to /item-shop/purchase.data.
+  const API = {
+    shop: '/item-shop.data?_routes=routes%2Fitem-shop._index',
+    csrf: '/item-shop/resources/csrf-token.data?_routes=routes%2Fitem-shop.resources.csrf-token',
+    profile: '/item-shop/resources/get-profile.data?_routes=routes%2Fitem-shop.resources.get-profile',
+    purchase: '/item-shop/purchase.data',
+  };
+
+  // turbo-stream: the first line is a JSON array; index 0 is the root and every other value
+  // points at other slots by index. Objects use "_<keyIndex>" keys. Later lines are deferred promises.
+  const TS_CONST = { '-1': undefined, '-2': NaN, '-3': -Infinity, '-4': -0, '-5': null, '-6': Infinity, '-7': undefined };
+  function decodeStream(text) {
+    const nl = text.indexOf('\n');
+    const table = JSON.parse(nl >= 0 ? text.slice(0, nl) : text);
+    if (!Array.isArray(table)) return table;
+    const memo = new Map();
+    const ref = i => {
+      if (typeof i !== 'number') return i;
+      if (i < 0) return TS_CONST[i];
+      if (memo.has(i)) return memo.get(i);
+      const raw = table[i];
+      if (raw === null || typeof raw !== 'object') { memo.set(i, raw); return raw; }
+      if (Array.isArray(raw)) {
+        if (typeof raw[0] === 'string') {             // typed value: ["D", ms], ["U", url], ...
+          const [tag, a] = raw;
+          const v = tag === 'D' ? new Date(a).toISOString() : (tag === 'U' || tag === 'B') ? String(a) : null;
+          memo.set(i, v);
+          return v;
+        }
+        const arr = [];
+        memo.set(i, arr);
+        raw.forEach(x => arr.push(ref(x)));
+        return arr;
+      }
+      const obj = {};
+      memo.set(i, obj);
+      for (const [k, v] of Object.entries(raw)) obj[k[0] === '_' ? table[+k.slice(1)] : k] = ref(v);
+      return obj;
+    };
+    return ref(0);
+  }
+
+  async function getData(url, init) {
+    const r = await fetch(url, { credentials: 'include', ...init });
+    const text = await r.text();
+    let data = null;
+    try { data = decodeStream(text); } catch { /* not a data response */ }
+    if (!r.ok && !data) throw new Error(`fortnite.com answered HTTP ${r.status}`);
+    return { status: r.status, data };
+  }
+
+  // depth-first search through decoded loader data
+  function walk(root, visit) {
+    const seen = new Set();
+    const go = (o, depth) => {
+      if (!o || typeof o !== 'object' || depth > 18 || seen.has(o)) return;
+      seen.add(o);
+      if (visit(o) === false) return;
+      for (const k in o) go(o[k], depth + 1);
+    };
+    go(root, 0);
+  }
+
+  const isOffer = o => typeof o.offerId === 'string' && o.pricing && typeof o.pricing === 'object';
+  const offerFree = o => o.pricing.finalPrice === 0 && o.pricing.currencyType === 'MtxCurrency';
+  const offerOwned = o => String(o.ownershipStatus || '').toLowerCase() === 'owned';
+  const offerBundle = o => /bundle/i.test([o.assetType, o.offerMainType, o.offerType, o.type].filter(Boolean).join(' '));
+  function offerImg(o) {
+    let best = '';
+    walk(o.image || o.images || o.displayAssets, x => {
+      for (const k of ['md', 'sm', 'lg', 'url', 'xs']) if (!best && typeof x[k] === 'string' && /^https?:/.test(x[k])) best = x[k];
+      return !best;
+    });
+    return best;
+  }
+
+  function collect(root, into) {
+    walk(root, o => {
+      if (!isOffer(o)) return true;
+      if (!into.has(o.offerId)) into.set(o.offerId, o);
+      return false;
+    });
+  }
+
+  // category ("View All") pages can hold offers the home page only previews
+  function categoryPaths(root) {
+    const out = new Set(findViewAll().map(norm));
+    walk(root, o => {
+      for (const k in o) {
+        const v = o[k];
+        if (typeof v === 'string' && /^(https:\/\/www\.fortnite\.com)?(\/[a-z]{2}(-[a-z]{2})?)?\/item-shop\/[a-z0-9-]+\/?$/i.test(v)) {
+          const p = norm(v);
+          if (!/\/(purchase|login|resources)$/.test(p)) out.add(p);
+        }
+      }
+      return true;
+    });
+    out.delete('/item-shop');
+    return [...out].slice(0, 25);
+  }
+
+  async function readShop(withCategories) {
+    const { data } = await getData(API.shop);
+    const page = data && data['routes/item-shop._index'] && data['routes/item-shop._index'].data;
+    if (!page) throw new Error("Couldn't read the Item Shop data");
+    let loggedIn = true;
+    walk(page, o => { if (o.isLoggedIn === false) loggedIn = false; return loggedIn; });
+    const offers = new Map();
+    collect(page, offers);
+    if (withCategories) {
+      await Promise.all(categoryPaths(page).map(p =>
+        getData(p + '.data').then(r => collect(r.data, offers)).catch(() => { /* optional page */ })));
+    }
+    return { loggedIn, offers: [...offers.values()] };
+  }
+
+  // with the token active, (almost) everything priced in V-Bucks shows a final price of 0
+  function tokenActive(offers) {
+    const vb = offers.filter(o => o.pricing.currencyType === 'MtxCurrency');
+    return vb.length > 0 && vb.filter(offerFree).length * 2 >= vb.length;
+  }
+
+  async function getCsrf() {
+    const { data } = await getData(API.csrf);
+    const t = data && data['routes/item-shop.resources.csrf-token'] && data['routes/item-shop.resources.csrf-token'].data;
+    if (!t || !t.csrfToken) throw new Error("Couldn't get a CSRF token");
+    return t.csrfToken;
+  }
+
+  async function getBalance() {
+    try {
+      const { data } = await getData(API.profile);
+      let bal = null;
+      walk(data, o => {
+        if (o.vbucksWallet && typeof o.vbucksWallet.balance === 'number') bal = o.vbucksWallet.balance;
+        return bal === null;
+      });
+      return bal;
+    } catch { return null; }
+  }
+
+  const errText = e => (typeof e === 'string' ? e : e && typeof e.message === 'string' ? e.message : JSON.stringify(e) || '')
+    .replace(/^\w*Error:\s*/, '');
+
+  // same request as the shop's Confirm button, always with an expected total of 0 V-Bucks:
+  // the server refuses it if the offer isn't actually free
+  async function purchase(offerId, csrf) {
+    let why = '';
+    for (let attempt = 1; attempt <= CFG.claimRetries; attempt++) {
+      let status = 0, res = null;
+      try {
+        const r = await getData(API.purchase, {
+          method: 'POST',
+          body: new URLSearchParams({ csrfToken: csrf.token, offerId, expectedTotalPrice: '0' }),
+        });
+        status = r.status;
+        // single-fetch wraps the action result as { data: result }; accept the bare result too
+        const d = r.data;
+        res = d && typeof d === 'object' && !('success' in d) && d.data && typeof d.data === 'object' ? d.data : d;
+      } catch (e) { why = errText(e); }
+      if (res && res.success) {
+        let granted = 0;
+        walk(res.data, o => { if (o.lootResult && Array.isArray(o.lootResult.items)) granted += o.lootResult.items.length; return true; });
+        return { result: 'claimed', granted };
+      }
+      if (res) why = errText(res.error || res.message || `HTTP ${status}`);
+      if (/already own/i.test(why)) return { result: 'owned' };
+      if (/csrf/i.test(why) && !csrf.renewed) { csrf.renewed = true; csrf.token = await getCsrf(); continue; }
+      if (status === 429 || status >= 500 || !status || /throttl|too many|rate.?limit|timed? ?out|temporar|try again/i.test(why)) {
+        await sleep(900 * attempt + Math.random() * 500);
+        continue;
+      }
+      break;
+    }
+    return { result: 'failed', why: (why || 'Unknown error').slice(0, 160) };
+  }
+
+  // run `job` over `list` with at most `n` in flight; stops early when `halt()` says so
+  async function pool(list, n, halt, job) {
+    let next = 0;
+    const lane = async () => { while (next < list.length && !halt()) await job(list[next++]); };
+    await Promise.all(Array.from({ length: Math.max(1, Math.min(n, list.length)) }, lane));
+  }
+
+  // =====================================================
   //                     WORKER TAB
   // =====================================================
   if (location.hash === '#pso-worker') sessionStorage.setItem('pso_worker', '1');
@@ -177,10 +380,15 @@
 
   function finishItem(key, status, msg) {
     update(s => {
-      if (s.items[key]) s.items[key].status = status;
+      const it = s.items[key];
+      // it was FREE when scanned, so if it's owned now a bundle we just claimed included it
+      if (it && status === 'owned' && s.bundlesClaimed > 0 && !it.bundle) { status = 'bundled'; msg = 'Came with a bundle'; }
+      if (it) it.status = status;
+      if (it && it.bundle && status === 'claimed') s.bundlesClaimed++;
       s.queue = s.queue.filter(k => k !== key);
       s.current = null; s.navTries = 0; s.processed++;
-      addLog(s, `${msg}: ${s.items[key] ? s.items[key].name : key}`);
+      if (s.stage === 'bundles' && !(s.queue[0] && s.items[s.queue[0]].bundle)) s.stage = 'items';
+      addLog(s, `${msg}: ${it ? it.name : key}`);
     });
   }
 
@@ -189,6 +397,7 @@
       if (s.phase === 'scanning-categories') { addLog(s, `${msg}: ${s.categories[s.catIndex]}`); s.catIndex++; }
       else if (s.phase === 'claiming' && s.queue.length) {
         const k = s.queue.shift(); s.items[k].status = 'failed'; s.processed++;
+        if (s.stage === 'bundles' && !(s.queue[0] && s.items[s.queue[0]].bundle)) s.stage = 'items';
         addLog(s, `${msg}: ${s.items[k].name}`);
       }
       s.navTries = 0;
@@ -360,8 +569,11 @@
   .pso-tile.s-owned img,.pso-tile.s-other img{filter:grayscale(1) brightness(.4)}
   .pso-tile.s-claiming{animation:psoPulse 1s ease-in-out infinite;z-index:1}
   .pso-tile.s-claiming img{transform:scale(1.08);filter:none}
-  .pso-tile.s-claimed img{filter:none}
-  .pso-tile.s-claimed::after,.pso-tile.s-failed::after,.pso-tile.s-unverified::after{position:absolute;top:6px;right:6px;width:24px;height:24px;border-radius:50%;display:grid;place-items:center;
+  .pso-tile.s-claimed img,.pso-tile.s-bundled img{filter:none}
+  .pso-tile .bd{position:absolute;top:6px;left:6px;padding:2px 6px;border-radius:6px;background:#ff9d2e;color:#2a1470;font:900 8px system-ui;letter-spacing:.8px;display:none}
+  .pso-tile.is-bundle .bd{display:block}
+  .pso-tile.s-bundled::after{content:'✓';background:#ff9d2e;box-shadow:0 0 14px #ff9d2e}
+  .pso-tile.s-claimed::after,.pso-tile.s-bundled::after,.pso-tile.s-failed::after,.pso-tile.s-unverified::after{position:absolute;top:6px;right:6px;width:24px;height:24px;border-radius:50%;display:grid;place-items:center;
     font:900 13px system-ui;color:#0c2a18;animation:psoPop .5s cubic-bezier(.2,1.8,.4,1) both}
   .pso-tile.s-claimed::after{content:'✓';background:#59ff9c;box-shadow:0 0 14px #59ff9c}
   .pso-tile.s-failed::after{content:'!';background:#ff5a7a;color:#fff}
@@ -472,8 +684,10 @@
               <div class="pso-chip"><span class="c" style="background:#c9b8ff"></span>Found <b id="pc-found">0</b></div>
               <div class="pso-chip"><span class="c" style="background:#ffe14d"></span>Remaining <b id="pc-left">0</b></div>
               <div class="pso-chip"><span class="c" style="background:#59ff9c"></span>Already owned <b id="pc-owned">0</b></div>
+              <div class="pso-chip"><span class="c" style="background:#ff9d2e"></span>Via bundles <b id="pc-bundled">0</b></div>
               <div class="pso-chip"><span class="c" style="background:#ff5a7a"></span>Failed <b id="pc-fail">0</b></div>
               <div class="pso-chip"><span class="c" style="background:#3fd6ff"></span>ETA <b id="pc-eta">–</b></div>
+              <div class="pso-chip" title="Checked before and after the run"><span class="c" style="background:#fff"></span>V-Bucks <b id="pc-vb">–</b></div>
             </div>
           </div>
         </div>
@@ -489,6 +703,7 @@
       ov, launch, card: $('pso-card'), grid: $('pso-grid'), num: $('pso-num'), total: $('pso-total'), fill: $('pso-fill'),
       phase: $('pso-phase'), dot: ov.querySelector('.pso-dot'), log: $('pso-log'), start: $('pso-start'), stop: $('pso-stop'),
       found: $('pc-found'), left: $('pc-left'), owned: $('pc-owned'), fail: $('pc-fail'), eta: $('pc-eta'),
+      bundled: $('pc-bundled'), vb: $('pc-vb'),
       empty: ov.querySelector('.pso-empty'), runId: null,
     };
     ui.start.onclick = start;
@@ -543,6 +758,17 @@
     idle: 'Ready', scanning: 'Scanning Item Shop', 'scanning-categories': 'Scanning "View All" pages',
     claiming: 'Claiming items', done: 'All done!', stopped: 'Stopped',
   };
+  function phaseText(s) {
+    if (s.phase === 'scanning' && s.mode === 'fast') return 'Reading the Item Shop';
+    if (s.phase === 'claiming' && s.stage === 'bundles') return 'Claiming bundles first';
+    if (s.phase === 'claiming' && s.stage === 'checking') return 'Checking what the bundles gave you';
+    return (PHASE_TEXT[s.phase] || s.phase) + (s.mode === 'fast' && ACTIVE.includes(s.phase) ? ' · fast mode' : '');
+  }
+  const NOTICE_TEXT = {
+    signin: 'You are not signed in on fortnite.com. Sign in with the account that has the token, then press Run again.',
+    notoken: "This account has no active Pirate Shop Access token, so the shop still costs V-Bucks. Nothing was bought.",
+    safety: 'Safety stop: your V-Bucks balance went down, so claiming was stopped.',
+  };
 
   function render(s) {
     if (!ui) return;
@@ -558,7 +784,7 @@
       if (!t) {
         t = document.createElement('div');
         t.title = it.name;
-        t.innerHTML = `<div class="ph">${(it.name || '?').slice(0, 1)}</div><img loading="lazy" referrerpolicy="no-referrer" alt=""><div class="nm"></div>`;
+        t.innerHTML = `<div class="ph">${(it.name || '?').slice(0, 1)}</div><img loading="lazy" referrerpolicy="no-referrer" alt=""><div class="bd">BUNDLE</div><div class="nm"></div>`;
         t.querySelector('.nm').textContent = it.name;
         t.style.animationDelay = `${Math.min(newCount++, 20) * 30}ms`;
         ui.grid.appendChild(t);
@@ -566,7 +792,8 @@
       }
       const img = t.querySelector('img');
       if (it.img && img.getAttribute('src') !== it.img) { img.onload = () => { const ph = t.querySelector('.ph'); if (ph) ph.remove(); }; img.src = it.img; }
-      const cls = 'pso-tile s-' + it.status;
+      const cls = 'pso-tile s-' + it.status + (it.bundle ? ' is-bundle' : '');
+      if (it.why && t.title !== `${it.name}: ${it.why}`) t.title = `${it.name}: ${it.why}`;
       if (t.className !== cls) {
         t.className = cls;
         if (it.status === 'claiming') t.scrollIntoView({ block: 'nearest', behavior: 'smooth' });
@@ -575,8 +802,8 @@
 
     const items = s.order.map(k => s.items[k]);
     const cnt = st => items.filter(i => i.status === st).length;
-    const claimed = cnt('claimed');
-    const toClaim = items.filter(i => ['free', 'claiming', 'claimed', 'failed', 'unverified'].includes(i.status)).length;
+    const claimed = cnt('claimed') + cnt('bundled');
+    const toClaim = items.filter(i => ['free', 'claiming', 'claimed', 'bundled', 'failed', 'unverified'].includes(i.status)).length;
     const total = s.total || toClaim;
     ui.total.textContent = total;
     animateNum(claimed);
@@ -585,13 +812,18 @@
     ui.fill.style.width = (total ? (claimed / total) * 100 : 0) + '%';
     ui.found.textContent = items.length;
     ui.owned.textContent = cnt('owned');
+    ui.bundled.textContent = cnt('bundled');
     ui.fail.textContent = cnt('failed') + cnt('unverified');
+    const b = s.balance || {};
+    ui.vb.textContent = b.start == null ? '–'
+      : b.end == null ? b.start.toLocaleString()
+      : b.end < b.start ? `${b.start.toLocaleString()} → ${b.end.toLocaleString()} ⚠` : `${b.end.toLocaleString()} ✓ untouched`;
     const left = s.phase === 'claiming' ? s.queue.length : cnt('free');
     ui.left.textContent = left;
     ui.eta.textContent = s.phase === 'claiming' && s.processed > 0 ? fmtEta(((Date.now() - s.claimStart) / s.processed) * left) : '–';
 
     const running = ACTIVE.includes(s.phase);
-    ui.phase.textContent = PHASE_TEXT[s.phase] || s.phase;
+    ui.phase.textContent = phaseText(s);
     ui.dot.className = 'pso-dot' + (running ? ' run' : s.phase === 'done' ? ' done' : '');
     ui.start.style.display = running ? 'none' : '';
     ui.start.textContent = s.phase === 'idle' ? 'Start' : 'Run again';
@@ -599,7 +831,8 @@
 
     const anyVisible = [...tiles.values()].some(t => t.offsetParent !== null);
     ui.empty.style.display = anyVisible ? 'none' : '';
-    ui.empty.textContent = running ? 'Looking for items…' : s.phase === 'done' ? 'Nothing left to claim 🎉' : 'Press Start to scan the Item Shop.';
+    ui.empty.textContent = running ? 'Looking for items…' : s.notice ? NOTICE_TEXT[s.notice] || s.notice
+      : s.phase === 'done' ? 'Nothing left to claim 🎉' : 'Press Start to scan the Item Shop.';
 
     const last = s.log[s.log.length - 1] || 'Waiting…';
     if (ui.log.textContent !== last) {
@@ -609,14 +842,182 @@
 
     const lt = ui.launch.querySelector('.lt'), lp = ui.launch.querySelector('.lp');
     lp.style.display = running ? '' : 'none';
-    lt.textContent = running ? `☠ ${claimed} / ${total}` : '☠ Auto-Claim';
+    lt.textContent = running ? `☠ ${claimed} / ${total}` : freeCount ? `☠ Auto-Claim · ${freeCount} free` : '☠ Auto-Claim';
   }
 
+  let running = false;
   async function start() {
     if (!isShopHome()) { location.href = '/item-shop'; return; }
+    if (running) return;
+    running = true;
     ensureAudio();
+    // the tab doing the work keeps a heartbeat, so a reload can tell a dead run from a live one
+    const beat = setInterval(() => { if (ACTIVE.includes(load().phase)) update(s => { s.beat = Date.now(); }); }, 1500);
+    try {
+      if (CFG.mode !== 'classic' && (await fastRun()) !== 'fallback') return;
+      await classicStart();
+    } finally {
+      clearInterval(beat);
+      running = false;
+      refreshFreeCount();
+    }
+  }
+
+  function toItem(o, status) {
+    return { key: o.offerId, offerId: o.offerId, name: o.title || o.name || 'Item', img: offerImg(o), status, bundle: offerBundle(o) };
+  }
+
+  // returns 'fallback' when the shop data couldn't be read and classic mode should take over
+  async function fastRun() {
+    const s0 = fresh();
+    Object.assign(s0, { mode: 'fast', phase: 'scanning', startedAt: Date.now(), beat: Date.now() });
+    addLog(s0, 'Reading the Item Shop…');
+    save(s0);
+    const halted = () => load().phase !== 'claiming';
+
+    let shop, csrfTok, startBal;
+    try {
+      [shop, csrfTok, startBal] = await Promise.all([readShop(true), getCsrf().catch(e => e), getBalance()]);
+      if (!shop.offers.length) throw new Error('No offers found in the shop data');
+    } catch (e) {
+      if (load().phase === 'stopped') return 'stopped';
+      if (CFG.mode === 'auto') {
+        update(s => addLog(s, `Fast mode unavailable (${errText(e)}). Switching to classic mode…`));
+        return 'fallback';
+      }
+      update(s => { s.phase = 'stopped'; addLog(s, 'Error: ' + errText(e)); });
+      return 'error';
+    }
+    if (load().phase === 'stopped') return 'stopped';
+
+    if (!shop.loggedIn || !tokenActive(shop.offers)) {
+      const notice = !shop.loggedIn ? 'signin' : 'notoken';
+      update(s => { s.phase = 'stopped'; s.notice = notice; addLog(s, NOTICE_TEXT[notice]); });
+      return notice;
+    }
+    if (csrfTok instanceof Error) {
+      update(s => { s.phase = 'stopped'; addLog(s, 'Error: ' + errText(csrfTok)); });
+      return 'error';
+    }
+    const csrf = { token: csrfTok };
+
+    // queue: unowned free offers, biggest bundles first, then singles
+    const unowned = shop.offers.filter(o => !offerOwned(o));
+    const free = unowned.filter(offerFree);
+    const price = o => o.pricing.basePrice || o.pricing.regularPrice || 0;
+    const bundles = free.filter(offerBundle).sort((a, b) => price(b) - price(a));
+    let singles = free.filter(o => !offerBundle(o));
+    const skipped = unowned.length - free.length;
+
+    update(s => {
+      s.balance.start = startBal;
+      for (const o of [...bundles, ...singles, ...shop.offers.filter(offerOwned), ...unowned.filter(o => !offerFree(o))]) {
+        if (s.items[o.offerId]) continue;
+        s.items[o.offerId] = toItem(o, offerOwned(o) ? 'owned' : offerFree(o) ? 'free' : 'other');
+        s.order.push(o.offerId);
+      }
+      s.queue = [...bundles, ...singles].map(o => o.offerId);
+      s.total = s.queue.length;
+      s.processed = 0;
+      s.claimStart = Date.now();
+      s.phase = 'claiming';
+      s.stage = bundles.length ? 'bundles' : 'items';
+      addLog(s, `Found ${shop.offers.length} offers: ${s.total} to claim (${bundles.length} bundle(s) first)` +
+        (skipped ? `, ${skipped} not covered by the token.` : '.'));
+    });
+    if (!bundles.length && !singles.length) return finishFast('Nothing to claim, you own everything!');
+
+    const claimOne = async o => {
+      if (halted()) return;
+      update(s => { s.current = o.offerId; s.items[o.offerId].status = 'claiming'; });
+      const r = await purchase(o.offerId, csrf);
+      update(s => {
+        const it = s.items[o.offerId];
+        it.status = r.result === 'owned' ? 'owned' : r.result;
+        if (r.why) it.why = r.why;
+        if (it.bundle && r.result === 'claimed') s.bundlesClaimed++;
+        s.queue = s.queue.filter(k => k !== o.offerId);
+        s.processed++;
+        if (s.current === o.offerId) s.current = null;
+        addLog(s, r.result === 'claimed' ? `Claimed${it.bundle ? ' bundle' : ''}: ${it.name}${r.granted > 1 ? ` (+${r.granted} items)` : ''}`
+          : r.result === 'owned' ? `Already owned: ${it.name}` : `Failed: ${it.name} (${r.why})`);
+      });
+    };
+
+    // 1) bundles
+    if (bundles.length) {
+      await pool(bundles, CFG.bundleConcurrency, halted, claimOne);
+      if (halted()) return 'stopped';
+
+      // 2) see which single items the bundles already gave us
+      if (singles.length && load().bundlesClaimed > 0) {
+        update(s => { s.stage = 'checking'; addLog(s, 'Checking what the bundles gave you…'); });
+        let fresh2 = null, midBal = null;
+        try { [fresh2, midBal] = await Promise.all([readShop(true), getBalance()]); } catch { /* keep going without it */ }
+        if (startBal != null && midBal != null && midBal < startBal) return safetyStop(startBal, midBal);
+        if (fresh2) {
+          const now = new Map(fresh2.offers.map(o => [o.offerId, o]));
+          const left = [];
+          update(s => {
+            for (const o of singles) {
+              const f = now.get(o.offerId), it = s.items[o.offerId];
+              if (f && offerOwned(f)) { it.status = 'bundled'; s.processed++; }
+              else if (f && !offerFree(f)) { it.status = 'failed'; it.why = 'no longer free'; s.processed++; }
+              else { left.push(o); continue; }
+              s.queue = s.queue.filter(k => k !== o.offerId);
+            }
+            addLog(s, `${singles.length - left.length} item(s) came with the bundles, ${left.length} left to claim.`);
+          });
+          singles = left;
+        }
+      }
+      if (halted()) return 'stopped';
+    }
+
+    // 3) everything else
+    update(s => { s.stage = 'items'; });
+    await pool(singles, CFG.concurrency, halted, claimOne);
+    if (halted()) return 'stopped';
+    return finishFast('All done! Reload the Item Shop to see everything as owned.', startBal);
+  }
+
+  async function finishFast(msg, startBal) {
+    const endBal = startBal != null ? await getBalance() : null;
+    if (startBal != null && endBal != null && endBal < startBal) return safetyStop(startBal, endBal);
+    update(s => {
+      s.balance.end = endBal;
+      s.phase = 'done'; s.stage = ''; s.current = null; s.finishedAt = Date.now();
+      addLog(s, msg);
+    });
+    return 'done';
+  }
+
+  function safetyStop(from, to) {
+    update(s => {
+      s.balance.end = to;
+      s.phase = 'stopped'; s.notice = 'safety';
+      addLog(s, `Safety stop: V-Bucks went from ${from} to ${to}.`);
+    });
+    return 'safety';
+  }
+
+  // launcher badge: how many free items are still unclaimed
+  let freeCount = 0, freeCountBusy = false;
+  async function refreshFreeCount() {
+    if (CFG.mode === 'classic' || freeCountBusy || !isShopHome()) return;
+    freeCountBusy = true;
+    try {
+      const shop = await readShop(true);
+      freeCount = shop.loggedIn && tokenActive(shop.offers) ? shop.offers.filter(o => !offerOwned(o) && offerFree(o)).length : 0;
+    } catch { freeCount = 0; } finally { freeCountBusy = false; }
+    render(load());
+  }
+
+  async function classicStart() {
+    const prev = load();
     const s = fresh();
-    s.phase = 'scanning'; s.startedAt = Date.now();
+    if (prev.mode === 'fast' && prev.phase === 'scanning') s.log = prev.log.slice(-5); // keep the fallback reason
+    s.phase = 'scanning'; s.startedAt = Date.now(); s.beat = Date.now();
     addLog(s, 'Scanning the Item Shop…');
     save(s);
     const cats = new Set();
@@ -651,9 +1052,15 @@
   buildUI();
   {
     const s = load();
-    if (s.phase === 'scanning') update(x => { x.phase = 'stopped'; addLog(x, 'Scan was interrupted (page reloaded).'); });
+    // runs that live in the shop tab (any fast run, the classic scan) die with a reload;
+    // a classic claim keeps going in its worker tab
+    const ownedByShopTab = s.mode === 'fast' || s.phase === 'scanning';
+    if (ACTIVE.includes(s.phase) && ownedByShopTab && Date.now() - (s.beat || 0) > 6000) {
+      update(x => { x.phase = 'stopped'; x.current = null; addLog(x, 'Run was interrupted (page reloaded). Press Run again to continue.'); });
+    }
     if (isShopHome() && ACTIVE.includes(load().phase)) openDash();
     render(load());
+    refreshFreeCount();
   }
 
   GM_addValueChangeListener(KEY, (_n, oldV, newV) => {
@@ -668,8 +1075,12 @@
   });
 
   // SPA navigation: only show the launcher on the Item Shop home page
+  let wasHome = isShopHome();
   setInterval(() => {
-    if (ui.ov.style.display !== 'flex') ui.launch.style.display = isShopHome() ? '' : 'none';
+    const home = isShopHome();
+    if (home && !wasHome && !running) refreshFreeCount();
+    wasHome = home;
+    if (ui.ov.style.display !== 'flex') ui.launch.style.display = home ? '' : 'none';
     if (ui.ov.style.display === 'flex' && ACTIVE.includes(load().phase)) render(load()); // keeps ETA fresh
   }, 1000);
 })();
