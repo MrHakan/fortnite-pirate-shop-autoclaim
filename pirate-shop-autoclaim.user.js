@@ -1,7 +1,7 @@
 // ==UserScript==
 // @name         Fortnite Pirate Shop Auto-Claim
 // @namespace    mrhakans.pirateshop
-// @version      3.1
+// @version      3.2
 // @description  Claims every FREE item in the Item Shop while Pirate Shop Access is active. Bundles first, never spends V-Bucks, live dashboard on the Item Shop.
 // @homepageURL  https://github.com/MrHakan/fortnite-pirate-shop-autoclaim
 // @updateURL    https://raw.githubusercontent.com/MrHakan/fortnite-pirate-shop-autoclaim/main/pirate-shop-autoclaim.user.js
@@ -264,6 +264,19 @@
     });
     return found;
   }
+
+  // Epic keeps unfinished placeholder offers in the data ("[VIRTUAL]1 x TBD (SID_Placeholder_688) ...");
+  // they can't be bought, so never queue them
+  function isPlaceholder(o) {
+    if (/^(tbd|placeholder)$/i.test(offerName(o))) return true;
+    let hit = false;
+    walk(o, x => {
+      for (const k in x) if (typeof x[k] === 'string' && /SID_Placeholder|\b1 x TBD\b/i.test(x[k])) hit = true;
+      return !hit;
+    });
+    return hit;
+  }
+  const isCard = o => !!offerName(o) && !isPlaceholder(o);
 
   // the same offerId can show up more than once; keep the most complete copy
   function collect(root, into) {
@@ -932,10 +945,10 @@
     }
     const csrf = { token: csrfTok };
 
-    // entries without a display name aren't shop cards (e.g. parts listed under a bundle): leave them alone
-    const cards = shop.offers.filter(o => offerName(o));
+    // unnamed entries and Epic's placeholder offers aren't shop cards: leave them alone
+    const cards = shop.offers.filter(isCard);
     const nameless = shop.offers.length - cards.length;
-    if (nameless) console.log('[PirateShop] ignored offers without a name:', shop.offers.filter(o => !offerName(o)));
+    if (nameless) console.log('[PirateShop] ignored unnamed / placeholder offers:', shop.offers.filter(o => !isCard(o)));
 
     // queue: unowned free offers, biggest bundles first, then singles
     const unowned = cards.filter(o => !offerOwned(o));
@@ -959,7 +972,7 @@
       s.phase = 'claiming';
       s.stage = bundles.length ? 'bundles' : 'items';
       addLog(s, `Found ${cards.length} offers: ${s.total} to claim (${bundles.length} bundle(s) first)` +
-        (skipped ? `, ${skipped} not covered by the token` : '') + (nameless ? `, ${nameless} unnamed entries ignored.` : '.'));
+        (skipped ? `, ${skipped} not covered by the token` : '') + (nameless ? `, ${nameless} placeholder/unnamed entries ignored.` : '.'));
     });
     if (!bundles.length && !singles.length) return finishFast('Nothing to claim, you own everything!');
 
@@ -1074,7 +1087,7 @@
     freeCountBusy = true;
     try {
       const shop = await readShop(true);
-      freeCount = shop.loggedIn && tokenActive(shop.offers) ? shop.offers.filter(o => offerName(o) && !offerOwned(o) && offerFree(o)).length : 0;
+      freeCount = shop.loggedIn && tokenActive(shop.offers) ? shop.offers.filter(o => isCard(o) && !offerOwned(o) && offerFree(o)).length : 0;
     } catch { freeCount = 0; } finally { freeCountBusy = false; }
     render(load());
   }
