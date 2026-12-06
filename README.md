@@ -19,7 +19,7 @@ A Tampermonkey userscript that claims **every free item in the Fortnite Item Sho
   - Found / Remaining / Already owned / Via bundles / Failed / ETA / V-Bucks stats
   - the corner button shows how many free items are still unclaimed
 - **Sounds:** a short blip per claimed item and a chime + confetti when finished. The **Only sound when finished** toggle mutes the per-item blip.
-- **Run again** retries anything that failed or was interrupted.
+- **Retries:** failed items get a second, slower pass with a fresh security token, and the log lists the most common failure reasons (hover a red tile to see its own). **Run again** retries anything still failed or interrupted.
 
 ## What is Pirate Shop Access?
 
@@ -48,6 +48,7 @@ Settings are at the top of the script (`CFG`):
 | `concurrency` | `4` | Fast mode: how many single items are claimed in parallel. |
 | `bundleConcurrency` | `1` | Fast mode: bundles are claimed one at a time so they never overlap. |
 | `claimRetries` | `4` | Fast mode: attempts per item when the server is busy or rate-limits. |
+| `fastViewAll` | `false` | Fast mode: also read the **VIEW ALL** pages. The Item Shop home data normally lists every offer already. |
 | `workerTabActive` | `false` | Classic mode: open the worker tab in the foreground. Turn this on if the background tab stalls. |
 | `scanStep` / `scanDelay` | `1.5` / `220` | Scan speed. Lower the step or raise the delay if items are missed. |
 | `claimTexts` / `confirmTexts` | … | Button labels the script will click. |

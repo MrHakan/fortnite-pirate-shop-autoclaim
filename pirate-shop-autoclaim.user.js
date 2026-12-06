@@ -1,7 +1,7 @@
 // ==UserScript==
 // @name         Fortnite Pirate Shop Auto-Claim
 // @namespace    mrhakans.pirateshop
-// @version      3.0
+// @version      3.1
 // @description  Claims every FREE item in the Item Shop while Pirate Shop Access is active. Bundles first, never spends V-Bucks, live dashboard on the Item Shop.
 // @homepageURL  https://github.com/MrHakan/fortnite-pirate-shop-autoclaim
 // @updateURL    https://raw.githubusercontent.com/MrHakan/fortnite-pirate-shop-autoclaim/main/pirate-shop-autoclaim.user.js
@@ -27,6 +27,7 @@
     concurrency: 4,        // fast mode: parallel claims for single items
     bundleConcurrency: 1,  // fast mode: bundles are claimed one by one so they never overlap
     claimRetries: 4,       // fast mode: attempts per item on throttling / server errors
+    fastViewAll: false,    // fast mode: also read "View All" pages (the home page data normally has everything)
     // classic mode
     claimTexts: ['purchase', 'claim', 'get for free', 'get free', 'buy now', 'buy', 'free', 'get'],
     confirmTexts: ['continue', 'proceed', 'confirm', 'purchase', 'claim', 'buy', 'yes', 'ok'],
@@ -224,7 +225,7 @@
     const text = await r.text();
     let data = null;
     try { data = decodeStream(text); } catch { /* not a data response */ }
-    if (!r.ok && !data) throw new Error(`fortnite.com answered HTTP ${r.status}`);
+    if (!r.ok && !data) throw Object.assign(new Error(`fortnite.com answered HTTP ${r.status}`), { status: r.status });
     return { status: r.status, data };
   }
 
@@ -253,10 +254,23 @@
     return best;
   }
 
+  // a shop card always has a display name; look in the usual places
+  function offerName(o) {
+    for (const k of ['title', 'displayName', 'name']) if (typeof o[k] === 'string' && o[k].trim()) return o[k].trim();
+    let found = '';
+    walk([o.item, o.items && o.items[0], o.meta, o.display].filter(Boolean), x => {
+      for (const k of ['title', 'displayName', 'name']) if (!found && typeof x[k] === 'string' && x[k].trim()) found = x[k].trim();
+      return !found;
+    });
+    return found;
+  }
+
+  // the same offerId can show up more than once; keep the most complete copy
   function collect(root, into) {
     walk(root, o => {
       if (!isOffer(o)) return true;
-      if (!into.has(o.offerId)) into.set(o.offerId, o);
+      const ex = into.get(o.offerId);
+      if (!ex || (!offerName(ex) && offerName(o))) into.set(o.offerId, o);
       return false;
     });
   }
@@ -286,9 +300,13 @@
     walk(page, o => { if (o.isLoggedIn === false) loggedIn = false; return loggedIn; });
     const offers = new Map();
     collect(page, offers);
-    if (withCategories) {
+    // the home page data already lists every offer; "View All" pages are only read when enabled,
+    // and only named offers are taken from them
+    if (withCategories && CFG.fastViewAll) {
+      const extra = new Map();
       await Promise.all(categoryPaths(page).map(p =>
-        getData(p + '.data').then(r => collect(r.data, offers)).catch(() => { /* optional page */ })));
+        getData(p + '.data').then(r => collect(r.data, extra)).catch(() => { /* optional page */ })));
+      for (const [id, o] of extra) if (!offers.has(id) && offerName(o)) offers.set(id, o);
     }
     return { loggedIn, offers: [...offers.values()] };
   }
@@ -323,20 +341,27 @@
 
   // same request as the shop's Confirm button, always with an expected total of 0 V-Bucks:
   // the server refuses it if the offer isn't actually free
+  async function renewCsrf(csrf, used) {
+    if (csrf.token !== used) return;                 // another claim already renewed it
+    if (!csrf.pending) csrf.pending = getCsrf().then(t => { csrf.token = t; }).catch(() => {}).finally(() => { csrf.pending = null; });
+    await csrf.pending;
+  }
+
   async function purchase(offerId, csrf) {
-    let why = '';
+    let why = '', renewals = 0;
     for (let attempt = 1; attempt <= CFG.claimRetries; attempt++) {
       let status = 0, res = null;
+      const used = csrf.token;
       try {
         const r = await getData(API.purchase, {
           method: 'POST',
-          body: new URLSearchParams({ csrfToken: csrf.token, offerId, expectedTotalPrice: '0' }),
+          body: new URLSearchParams({ csrfToken: used, offerId, expectedTotalPrice: '0' }),
         });
         status = r.status;
         // single-fetch wraps the action result as { data: result }; accept the bare result too
         const d = r.data;
         res = d && typeof d === 'object' && !('success' in d) && d.data && typeof d.data === 'object' ? d.data : d;
-      } catch (e) { why = errText(e); }
+      } catch (e) { why = errText(e); status = e.status || 0; }
       if (res && res.success) {
         let granted = 0;
         walk(res.data, o => { if (o.lootResult && Array.isArray(o.lootResult.items)) granted += o.lootResult.items.length; return true; });
@@ -344,7 +369,10 @@
       }
       if (res) why = errText(res.error || res.message || `HTTP ${status}`);
       if (/already own/i.test(why)) return { result: 'owned' };
-      if (/csrf/i.test(why) && !csrf.renewed) { csrf.renewed = true; csrf.token = await getCsrf(); continue; }
+      // tokens can rotate mid-run: renew (shared between parallel claims) and retry this item
+      if (/csrf|forbidden|invalid token|expired/i.test(why) || status === 403) {
+        if (renewals++ < 2) { await renewCsrf(csrf, used); continue; }
+      }
       if (status === 429 || status >= 500 || !status || /throttl|too many|rate.?limit|timed? ?out|temporar|try again/i.test(why)) {
         await sleep(900 * attempt + Math.random() * 500);
         continue;
@@ -556,12 +584,14 @@
   .pso-tabs{display:flex;gap:6px;padding:0 26px 10px}
   .pso-tabs button{border:0;background:transparent;color:#fff;opacity:.55;font:800 12px system-ui;letter-spacing:1px;padding:7px 12px;border-radius:9px;cursor:pointer;transition:opacity .2s,background .2s}
   .pso-tabs button.on{opacity:1;background:rgba(255,255,255,.1)}
-  #pso-grid{flex:1;overflow:auto;padding:4px 26px 18px;display:grid;grid-template-columns:repeat(auto-fill,minmax(84px,1fr));gap:10px;align-content:start;scroll-behavior:smooth}
+  #pso-grid{flex:1;min-height:0;overflow:auto;grid-auto-rows:max-content;padding:4px 26px 18px;display:grid;grid-template-columns:repeat(auto-fill,minmax(84px,1fr));gap:10px;align-content:start;scroll-behavior:smooth}
   #pso-grid::-webkit-scrollbar{width:8px}#pso-grid::-webkit-scrollbar-thumb{background:rgba(255,255,255,.15);border-radius:9px}
   #pso-grid.f-claim .s-owned,#pso-grid.f-claim .s-other{display:none}
   .pso-empty{grid-column:1/-1;text-align:center;padding:60px 0;opacity:.55;font-weight:700}
-  .pso-tile{position:relative;aspect-ratio:1;border-radius:16px;overflow:hidden;background:rgba(255,255,255,.07);animation:psoIn .5s cubic-bezier(.2,1.5,.4,1) both;transition:transform .25s,box-shadow .3s}
+  .pso-tile{position:relative;border-radius:16px;overflow:hidden;background:rgba(255,255,255,.07);animation:psoIn .5s cubic-bezier(.2,1.5,.4,1) both;transition:transform .25s,box-shadow .3s}
   .pso-tile:hover{transform:translateY(-3px)}
+  .pso-tile::before{content:'';display:block;padding-top:100%} /* square that can't be squashed by the scrolling grid */
+  .pso-tile img{position:absolute;inset:0}
   .pso-tile img{width:100%;height:100%;object-fit:cover;display:block;transition:filter .5s,transform .5s}
   .pso-tile .ph{position:absolute;inset:0;display:grid;place-items:center;font-weight:900;font-size:22px;opacity:.5}
   .pso-tile .nm{position:absolute;left:0;right:0;bottom:0;padding:16px 7px 6px;font-size:10px;font-weight:800;white-space:nowrap;overflow:hidden;text-overflow:ellipsis;background:linear-gradient(transparent,rgba(0,0,0,.85))}
@@ -762,6 +792,7 @@
     if (s.phase === 'scanning' && s.mode === 'fast') return 'Reading the Item Shop';
     if (s.phase === 'claiming' && s.stage === 'bundles') return 'Claiming bundles first';
     if (s.phase === 'claiming' && s.stage === 'checking') return 'Checking what the bundles gave you';
+    if (s.phase === 'claiming' && s.stage === 'retrying') return 'Retrying failed items';
     return (PHASE_TEXT[s.phase] || s.phase) + (s.mode === 'fast' && ACTIVE.includes(s.phase) ? ' · fast mode' : '');
   }
   const NOTICE_TEXT = {
@@ -864,7 +895,7 @@
   }
 
   function toItem(o, status) {
-    return { key: o.offerId, offerId: o.offerId, name: o.title || o.name || 'Item', img: offerImg(o), status, bundle: offerBundle(o) };
+    return { key: o.offerId, offerId: o.offerId, name: offerName(o) || 'Item', img: offerImg(o), status, bundle: offerBundle(o) };
   }
 
   // returns 'fallback' when the shop data couldn't be read and classic mode should take over
@@ -901,8 +932,13 @@
     }
     const csrf = { token: csrfTok };
 
+    // entries without a display name aren't shop cards (e.g. parts listed under a bundle): leave them alone
+    const cards = shop.offers.filter(o => offerName(o));
+    const nameless = shop.offers.length - cards.length;
+    if (nameless) console.log('[PirateShop] ignored offers without a name:', shop.offers.filter(o => !offerName(o)));
+
     // queue: unowned free offers, biggest bundles first, then singles
-    const unowned = shop.offers.filter(o => !offerOwned(o));
+    const unowned = cards.filter(o => !offerOwned(o));
     const free = unowned.filter(offerFree);
     const price = o => o.pricing.basePrice || o.pricing.regularPrice || 0;
     const bundles = free.filter(offerBundle).sort((a, b) => price(b) - price(a));
@@ -911,7 +947,7 @@
 
     update(s => {
       s.balance.start = startBal;
-      for (const o of [...bundles, ...singles, ...shop.offers.filter(offerOwned), ...unowned.filter(o => !offerFree(o))]) {
+      for (const o of [...bundles, ...singles, ...cards.filter(offerOwned), ...unowned.filter(o => !offerFree(o))]) {
         if (s.items[o.offerId]) continue;
         s.items[o.offerId] = toItem(o, offerOwned(o) ? 'owned' : offerFree(o) ? 'free' : 'other');
         s.order.push(o.offerId);
@@ -922,8 +958,8 @@
       s.claimStart = Date.now();
       s.phase = 'claiming';
       s.stage = bundles.length ? 'bundles' : 'items';
-      addLog(s, `Found ${shop.offers.length} offers: ${s.total} to claim (${bundles.length} bundle(s) first)` +
-        (skipped ? `, ${skipped} not covered by the token.` : '.'));
+      addLog(s, `Found ${cards.length} offers: ${s.total} to claim (${bundles.length} bundle(s) first)` +
+        (skipped ? `, ${skipped} not covered by the token` : '') + (nameless ? `, ${nameless} unnamed entries ignored.` : '.'));
     });
     if (!bundles.length && !singles.length) return finishFast('Nothing to claim, you own everything!');
 
@@ -978,7 +1014,37 @@
     update(s => { s.stage = 'items'; });
     await pool(singles, CFG.concurrency, halted, claimOne);
     if (halted()) return 'stopped';
-    return finishFast('All done! Reload the Item Shop to see everything as owned.', startBal);
+
+    // 4) one slower second pass over anything that failed, with a fresh token
+    const retry = () => { const s = load(); return s.order.filter(k => s.items[k].status === 'failed' && s.items[k].why !== 'no longer free'); };
+    if (retry().length) {
+      update(s => { s.stage = 'retrying'; addLog(s, `Retrying ${retry().length} failed item(s)…`); });
+      await sleep(2000);
+      try { csrf.token = await getCsrf(); } catch { /* keep the old one */ }
+      await pool(retry(), 2, halted, async key => {
+        update(s => { s.items[key].status = 'claiming'; s.current = key; });
+        const r = await purchase(key, csrf);
+        update(s => {
+          const it = s.items[key];
+          it.status = r.result;
+          it.why = r.why || '';
+          if (s.current === key) s.current = null;
+          addLog(s, r.result === 'failed' ? `Failed again: ${it.name} (${r.why})` : `${r.result === 'claimed' ? 'Claimed' : 'Already owned'} on retry: ${it.name}`);
+        });
+      });
+      if (halted()) return 'stopped';
+    }
+
+    // tell why the rest failed, most common reason first
+    const failed = (s => s.order.map(k => s.items[k]).filter(i => i.status === 'failed'))(load());
+    if (failed.length) {
+      const byWhy = {};
+      failed.forEach(i => { byWhy[i.why || 'unknown'] = (byWhy[i.why || 'unknown'] || 0) + 1; });
+      const top = Object.entries(byWhy).sort((a, b) => b[1] - a[1]).map(([w, n]) => `"${w}" ×${n}`).slice(0, 3).join(', ');
+      console.table(failed.map(i => ({ name: i.name, offerId: i.offerId, why: i.why })));
+      update(s => addLog(s, `${failed.length} failed. Reasons: ${top}. Hover a red tile for its reason.`));
+    }
+    return finishFast(`All done!${failed.length ? ` ${failed.length} failed, press Run again to retry.` : ''} Reload the Item Shop to see everything as owned.`, startBal);
   }
 
   async function finishFast(msg, startBal) {
@@ -1008,7 +1074,7 @@
     freeCountBusy = true;
     try {
       const shop = await readShop(true);
-      freeCount = shop.loggedIn && tokenActive(shop.offers) ? shop.offers.filter(o => !offerOwned(o) && offerFree(o)).length : 0;
+      freeCount = shop.loggedIn && tokenActive(shop.offers) ? shop.offers.filter(o => offerName(o) && !offerOwned(o) && offerFree(o)).length : 0;
     } catch { freeCount = 0; } finally { freeCountBusy = false; }
     render(load());
   }
