@@ -1,7 +1,7 @@
 // ==UserScript==
 // @name         Fortnite Pirate Shop Auto-Claim
 // @namespace    mrhakans.pirateshop
-// @version      3.2
+// @version      3.3
 // @description  Claims every FREE item in the Item Shop while Pirate Shop Access is active. Bundles first, never spends V-Bucks, live dashboard on the Item Shop.
 // @homepageURL  https://github.com/MrHakan/fortnite-pirate-shop-autoclaim
 // @updateURL    https://raw.githubusercontent.com/MrHakan/fortnite-pirate-shop-autoclaim/main/pirate-shop-autoclaim.user.js
@@ -181,18 +181,32 @@
   // loader data as a flat turbo-stream table, and the Purchase button posts to /item-shop/purchase.data.
   const API = {
     shop: '/item-shop.data?_routes=routes%2Fitem-shop._index',
+    shopAll: '/item-shop.data',
     csrf: '/item-shop/resources/csrf-token.data?_routes=routes%2Fitem-shop.resources.csrf-token',
     profile: '/item-shop/resources/get-profile.data?_routes=routes%2Fitem-shop.resources.get-profile',
     purchase: '/item-shop/purchase.data',
   };
 
   // turbo-stream: the first line is a JSON array; index 0 is the root and every other value
-  // points at other slots by index. Objects use "_<keyIndex>" keys. Later lines are deferred promises.
-  const TS_CONST = { '-1': undefined, '-2': NaN, '-3': -Infinity, '-4': -0, '-5': null, '-6': Infinity, '-7': undefined };
+  // points at other slots by index. Objects use "_<keyIndex>" keys. Slow parts of the page
+  // (personalised sections etc.) arrive as extra lines "P<id>:[...]" that resolve ["P", id]
+  // placeholders; their entries continue the same index space.
   function decodeStream(text) {
-    const nl = text.indexOf('\n');
-    const table = JSON.parse(nl >= 0 ? text.slice(0, nl) : text);
+    const lines = text.split('\n').filter(l => l.trim());
+    const table = JSON.parse(lines[0]);
     if (!Array.isArray(table)) return table;
+    const deferred = new Map();                         // promise id -> index of its value
+    for (const line of lines.slice(1)) {
+      const m = /^([PE])(\d+):([\s\S]*)$/.exec(line);
+      if (!m) continue;
+      let part;
+      try { part = JSON.parse(m[3]); } catch { continue; }
+      if (m[1] === 'E') continue;                       // a part that failed on the server
+      if (typeof part === 'number') { deferred.set(+m[2], part); continue; }
+      if (!Array.isArray(part) || !part.length) continue;
+      deferred.set(+m[2], table.length);
+      table.push(...part);
+    }
     const memo = new Map();
     const ref = i => {
       if (typeof i !== 'number') return i;
@@ -201,8 +215,14 @@
       const raw = table[i];
       if (raw === null || typeof raw !== 'object') { memo.set(i, raw); return raw; }
       if (Array.isArray(raw)) {
-        if (typeof raw[0] === 'string') {             // typed value: ["D", ms], ["U", url], ...
+        if (typeof raw[0] === 'string') {             // typed value: ["D", ms], ["P", id], ...
           const [tag, a] = raw;
+          if (tag === 'P') {
+            memo.set(i, null);                          // guards against cycles
+            const v = deferred.has(a) ? ref(deferred.get(a)) : null;
+            memo.set(i, v);
+            return v;
+          }
           const v = tag === 'D' ? new Date(a).toISOString() : (tag === 'U' || tag === 'B') ? String(a) : null;
           memo.set(i, v);
           return v;
@@ -313,6 +333,9 @@
     walk(page, o => { if (o.isLoggedIn === false) loggedIn = false; return loggedIn; });
     const offers = new Map();
     collect(page, offers);
+    // the layout route can carry sections too (e.g. personalised picks)
+    try { const all = await getData(API.shopAll); collect(all.data, offers); } catch { /* optional */ }
+    if (withCategories) await addMissingCards(offers);
     // the home page data already lists every offer; "View All" pages are only read when enabled,
     // and only named offers are taken from them
     if (withCategories && CFG.fastViewAll) {
@@ -322,6 +345,36 @@
       for (const [id, o] of extra) if (!offers.has(id) && offerName(o)) offers.set(id, o);
     }
     return { loggedIn, offers: [...offers.values()] };
+  }
+
+  // safety net: a card that says FREE on the page but isn't in the shop data (personalised or
+  // lazily loaded sections) is looked up through its own item page, which carries its offer
+  const nameKey = n => String(n || '').toLowerCase().replace(/[^a-z0-9]+/g, '');
+  async function addMissingCards(offers) {
+    if (!isShopHome()) return;
+    const known = new Set([...offers.values()].map(o => nameKey(offerName(o))).filter(Boolean));
+    const seen = new Set();
+    const missing = parseCards().filter(c => {
+      const k = nameKey(c.name);
+      if (c.status !== 'free' || !k || known.has(k) || seen.has(k)) return false;
+      seen.add(k);
+      return true;
+    }).slice(0, 40);
+    if (!missing.length) return;
+    console.log('[PirateShop] FREE cards not in the shop data, reading their pages:', missing.map(c => c.name));
+    await pool(missing, 4, () => false, async c => {
+      try {
+        const path = new URL(c.url, location.origin).pathname.replace(/\/+$/, '');
+        const found = new Map();
+        collect((await getData(path + '.data')).data, found);
+        const list = [...found.values()].filter(isCard);
+        // the page's own offer is the one with the card's name; bundle pages also list their parts
+        const own = list.find(o => nameKey(offerName(o)) === nameKey(c.name))
+          || (c.bundle && list.find(offerBundle))
+          || (list.length === 1 ? list[0] : null);
+        if (own && !offers.has(own.offerId)) offers.set(own.offerId, own);
+      } catch { /* page unavailable */ }
+    });
   }
 
   // with the token active, (almost) everything priced in V-Bucks shows a final price of 0

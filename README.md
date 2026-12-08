@@ -10,7 +10,7 @@ A Tampermonkey userscript that claims **every free item in the Fortnite Item Sho
 - **Bundles first:** bundles are claimed before anything else (biggest first). The shop is then checked again, and items you already got from a bundle are skipped instead of being claimed one by one.
 - **Never spends V-Bucks:** every claim is sent with an expected price of **0**, so the server refuses anything that isn't actually free. Your V-Bucks balance is checked before, between and after the run, and the run stops if it ever goes down.
 - **Account checks:** tells you when you're signed out or the account has no active Pirate Shop Access token, and buys nothing.
-- **Full shop coverage:** includes the **VIEW ALL** pages (Jam Tracks etc.). Items you already own are skipped.
+- **Full shop coverage:** includes personalised sections such as **Curated Picks**; any card that shows **FREE** on the page but is missing from the shop data is looked up through its own item page. Items you already own are skipped.
 - **Classic mode fallback:** if the shop data can't be read, the script switches to the old behaviour automatically: it opens each item in a background worker tab and clicks Purchase (bundles first there too), handling the lyrics warning and never pressing Cancel, Gift, Wishlist or Buy V-Bucks.
 - **Live dashboard:**
   - centered glass panel with the page blurred behind it
