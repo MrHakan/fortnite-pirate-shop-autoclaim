@@ -46,7 +46,8 @@ Settings are at the top of the script (`CFG`):
 |---|---|---|
 | `mode` | `'auto'` | `'auto'` uses fast mode and falls back to classic, `'fast'` or `'classic'` forces one. |
 | `concurrency` | `4` | Fast mode: how many single items are claimed in parallel. |
-| `bundleConcurrency` | `1` | Fast mode: bundles are claimed one at a time so they never overlap. |
+| `bundleConcurrency` | `4` | Fast mode: how many bundles are claimed in parallel. Items two bundles share are caught by the re-check after the bundles. |
+| `requestTimeout` | `25000` | Fast mode: a request that hangs this long (ms) is cancelled and retried. |
 | `claimRetries` | `4` | Fast mode: attempts per item when the server is busy or rate-limits. |
 | `fastViewAll` | `false` | Fast mode: also read the **VIEW ALL** pages. The Item Shop home data normally lists every offer already. |
 | `workerTabActive` | `false` | Classic mode: open the worker tab in the foreground. Turn this on if the background tab stalls. |

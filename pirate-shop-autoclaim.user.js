@@ -1,7 +1,7 @@
 // ==UserScript==
 // @name         Fortnite Pirate Shop Auto-Claim
 // @namespace    mrhakans.pirateshop
-// @version      3.3
+// @version      3.4
 // @description  Claims every FREE item in the Item Shop while Pirate Shop Access is active. Bundles first, never spends V-Bucks, live dashboard on the Item Shop.
 // @homepageURL  https://github.com/MrHakan/fortnite-pirate-shop-autoclaim
 // @updateURL    https://raw.githubusercontent.com/MrHakan/fortnite-pirate-shop-autoclaim/main/pirate-shop-autoclaim.user.js
@@ -25,7 +25,8 @@
     // 'classic' = open every item page in a worker tab and click the buttons
     mode: 'auto',
     concurrency: 4,        // fast mode: parallel claims for single items
-    bundleConcurrency: 1,  // fast mode: bundles are claimed one by one so they never overlap
+    bundleConcurrency: 4,  // fast mode: parallel claims for bundles (overlaps are caught by the re-check after them)
+    requestTimeout: 25000, // fast mode: give up on a request that hangs this long (ms) and retry it
     claimRetries: 4,       // fast mode: attempts per item on throttling / server errors
     fastViewAll: false,    // fast mode: also read "View All" pages (the home page data normally has everything)
     // classic mode
@@ -69,6 +70,8 @@
   const load = () => GM_getValue(KEY, null) || fresh();
   const save = s => GM_setValue(KEY, s);
   const update = fn => { const s = load(); fn(s); save(s); return s; };
+  // count a finished claim; recent finish times give the ETA (works for parallel claims too)
+  const markDone = s => { s.processed++; s.doneTimes = [...(s.doneTimes || []), Date.now()].slice(-24); };
   const addLog = (s, m) => { console.log('[PirateShop]', m); s.log.push(m); s.log = s.log.slice(-40); };
 
   // ---------- page parsing ----------
@@ -241,8 +244,15 @@
   }
 
   async function getData(url, init) {
-    const r = await fetch(url, { credentials: 'include', ...init });
-    const text = await r.text();
+    const ctl = new AbortController();
+    const timer = setTimeout(() => ctl.abort(), CFG.requestTimeout);
+    let r, text;
+    try {
+      r = await fetch(url, { credentials: 'include', signal: ctl.signal, ...init });
+      text = await r.text();
+    } catch (e) {
+      throw ctl.signal.aborted ? Object.assign(new Error('request timed out'), { status: 0 }) : e;
+    } finally { clearTimeout(timer); }
     let data = null;
     try { data = decodeStream(text); } catch { /* not a data response */ }
     if (!r.ok && !data) throw Object.assign(new Error(`fortnite.com answered HTTP ${r.status}`), { status: r.status });
@@ -480,7 +490,7 @@
       if (it) it.status = status;
       if (it && it.bundle && status === 'claimed') s.bundlesClaimed++;
       s.queue = s.queue.filter(k => k !== key);
-      s.current = null; s.navTries = 0; s.processed++;
+      s.current = null; s.navTries = 0; markDone(s);
       if (s.stage === 'bundles' && !(s.queue[0] && s.items[s.queue[0]].bundle)) s.stage = 'items';
       addLog(s, `${msg}: ${it ? it.name : key}`);
     });
@@ -490,7 +500,7 @@
     update(s => {
       if (s.phase === 'scanning-categories') { addLog(s, `${msg}: ${s.categories[s.catIndex]}`); s.catIndex++; }
       else if (s.phase === 'claiming' && s.queue.length) {
-        const k = s.queue.shift(); s.items[k].status = 'failed'; s.processed++;
+        const k = s.queue.shift(); s.items[k].status = 'failed'; markDone(s);
         if (s.stage === 'bundles' && !(s.queue[0] && s.items[s.queue[0]].bundle)) s.stage = 'items';
         addLog(s, `${msg}: ${s.items[k].name}`);
       }
@@ -844,6 +854,12 @@
     numRaf = requestAnimationFrame(step);
   }
 
+  function etaMs(s, left) {
+    const t = s.doneTimes || [];
+    if (t.length >= 4) return ((t[t.length - 1] - t[0]) / (t.length - 1)) * left;   // recent throughput
+    return ((Date.now() - s.claimStart) / s.processed) * left;
+  }
+
   function fmtEta(ms) {
     if (!isFinite(ms) || ms <= 0) return '–';
     const s = Math.round(ms / 1000);
@@ -917,7 +933,7 @@
       : b.end < b.start ? `${b.start.toLocaleString()} → ${b.end.toLocaleString()} ⚠` : `${b.end.toLocaleString()} ✓ untouched`;
     const left = s.phase === 'claiming' ? s.queue.length : cnt('free');
     ui.left.textContent = left;
-    ui.eta.textContent = s.phase === 'claiming' && s.processed > 0 ? fmtEta(((Date.now() - s.claimStart) / s.processed) * left) : '–';
+    ui.eta.textContent = s.phase === 'claiming' && s.processed > 0 ? fmtEta(etaMs(s, left)) : '–';
 
     const running = ACTIVE.includes(s.phase);
     ui.phase.textContent = phaseText(s);
@@ -1039,7 +1055,7 @@
         if (r.why) it.why = r.why;
         if (it.bundle && r.result === 'claimed') s.bundlesClaimed++;
         s.queue = s.queue.filter(k => k !== o.offerId);
-        s.processed++;
+        markDone(s);
         if (s.current === o.offerId) s.current = null;
         addLog(s, r.result === 'claimed' ? `Claimed${it.bundle ? ' bundle' : ''}: ${it.name}${r.granted > 1 ? ` (+${r.granted} items)` : ''}`
           : r.result === 'owned' ? `Already owned: ${it.name}` : `Failed: ${it.name} (${r.why})`);
