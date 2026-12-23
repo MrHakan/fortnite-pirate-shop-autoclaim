@@ -1,7 +1,7 @@
 // ==UserScript==
 // @name         Fortnite Pirate Shop Auto-Claim
 // @namespace    mrhakans.pirateshop
-// @version      3.4
+// @version      3.5
 // @description  Claims every FREE item in the Item Shop while Pirate Shop Access is active. Bundles first, never spends V-Bucks, live dashboard on the Item Shop.
 // @homepageURL  https://github.com/MrHakan/fortnite-pirate-shop-autoclaim
 // @updateURL    https://raw.githubusercontent.com/MrHakan/fortnite-pirate-shop-autoclaim/main/pirate-shop-autoclaim.user.js
@@ -38,6 +38,8 @@
     scanStuckSteps: 3,     // how many "no movement" steps = bottom reached
     pageSettle: 1200,      // wait after a page loads (ms)
     ownedSkipAfter: 3500,  // item page shows OWNED and no button → skip after (ms)
+    priceTimeout: 4000,    // max wait for the item page to show its price (ms); no readable price = not bought
+    paidStopAfter: 3,      // stop when this many items in a row turn out to cost V-Bucks (token ended)
     itemTimeout: 15000,    // max wait for the purchase button (ms)
     confirmTimeout: 14000, // max time for dialogs + verification after clicking (ms)
     afterClickDelay: 900,  // wait after each dialog click (ms)
@@ -60,6 +62,13 @@
   const onUrl = u => !!u && norm(location.href) === norm(u);
   const visible = el => el && el.getClientRects().length > 0 && getComputedStyle(el).visibility !== 'hidden';
 
+  const NOTICE_TEXT = {
+    signin: 'You are not signed in on fortnite.com. Sign in with the account that has the token, then press Run again.',
+    notoken: "This account has no active Pirate Shop Access token, so the shop still costs V-Bucks. Nothing was bought.",
+    expired: 'Items cost V-Bucks now, so Pirate Shop Access has probably ended. Claiming was stopped and none of those items were bought.',
+    safety: 'Safety stop: your V-Bucks balance went down, so claiming was stopped.',
+  };
+
   // ---------- shared state (synced between tabs) ----------
   const fresh = () => ({
     runId: Date.now(), mode: 'classic', phase: 'idle', stage: '', notice: '', beat: 0,
@@ -74,11 +83,64 @@
   const markDone = s => { s.processed++; s.doneTimes = [...(s.doneTimes || []), Date.now()].slice(-24); };
   const addLog = (s, m) => { console.log('[PirateShop]', m); s.log.push(m); s.log = s.log.slice(-40); };
 
+  // ---------- prices on the page ----------
+  const PRICE = '[data-testid="vbuck-price"]';
+  const nameKey = n => String(n || '').toLowerCase().replace(/[^\p{L}\p{N}]+/gu, '');
+
+  // text pieces of an element, without the crossed-out original price
+  function texts(root) {
+    const out = [];
+    const tw = document.createTreeWalker(root, NodeFilter.SHOW_TEXT);
+    while (tw.nextNode()) {
+      const t = tw.currentNode.nodeValue.trim();
+      if (t && !tw.currentNode.parentElement.closest('s, del, style, script, [data-testid="original-price"]')) out.push(t);
+    }
+    return out;
+  }
+
+  // 'free', 'paid' or '' (no price here). Only a FREE label of its own counts, never the word inside
+  // a name ("Free Fallin'"); `names` are the item's own names, for a song that is just called "Free".
+  function readPrice(root, names = []) {
+    const own = new Set(names.map(nameKey));
+    const isFree = t => /^free!?$/i.test(t);
+    if (texts(root).some(t => isFree(t) && !own.has(nameKey(t)))) return 'free';
+    const blocks = root.matches(PRICE) ? [root] : [...root.querySelectorAll(PRICE)];
+    const seen = (blocks.length ? blocks : [root]).map(el => {
+      let paid = false, zero = false, balance = false;
+      for (const t of texts(el)) {
+        if (blocks.length && isFree(t)) return 'free';   // inside a price it's never the name
+        if (/\b(balance|wallet|remaining|you have)\b/i.test(t)) { balance = !/\d/.test(t); continue; }
+        const bare = /^\d[\d.,\s]*$/.test(t);
+        const amount = bare ? t : (/(\d[\d.,]*)\s*v-?bucks/i.exec(t) || [])[1];
+        if (amount && !balance) {
+          if (+amount.replace(/\D/g, '') > 0) paid = true;
+          else if (!bare || blocks.length) zero = true;
+        }
+        balance = false;
+      }
+      return paid ? 'paid' : zero ? 'free' : '';
+    });
+    return seen.includes('paid') ? 'paid' : seen.includes('free') ? 'free' : '';
+  }
+
+  // the price next to a button: climb until something shows one, but never as far as the
+  // list of the bundle's contents or the rest of the page
+  function priceNear(btn, names) {
+    for (let el = btn; el && !el.matches('main, body, html') && !el.querySelector('[data-testid="carousel"]'); el = el.parentElement) {
+      const p = readPrice(el, names);
+      if (p) return p;
+    }
+    return '';
+  }
+
   // ---------- page parsing ----------
   function cardOf(a) {
+    const tile = a.closest('[data-testid="grid-catalog-item"]');
+    if (tile) return tile;
     let el = a;
     for (let i = 0; i < 6 && el.parentElement; i++) {
       const p = el.parentElement;
+      if (p.querySelector('#pso-ov')) break;   // never read our own dashboard
       const n = new Set([...p.querySelectorAll('a[href*="/item-shop/"]')].filter(x => isItemUrl(x.href)).map(x => norm(x.href))).size;
       if (n > 1) break;
       el = p;
@@ -94,14 +156,22 @@
       const text = (card.innerText || '').trim();
       const lines = text.split('\n').map(x => x.trim()).filter(Boolean);
       const up = text.toUpperCase();
-      const status = /\bOWNED\b/.test(up) ? 'owned' : /\bFREE\b/.test(up) ? 'free' : 'other';
+      // the item's own name must not decide its status ("Free Fallin'" is not a free song)
+      const titleEl = card.querySelector('[data-testid="item-title"]');
+      const title = titleEl ? (titleEl.innerText || '').trim().split('\n')[0].trim() : '';
+      const slug = nameKey(norm(a.href).split('/').pop());
+      const isTitle = l => nameKey(l) === nameKey(title) || (!/^(free|owned)$/i.test(l) && nameKey(l) && slug.startsWith(nameKey(l)));
+      const rest = lines.filter(l => !isTitle(l));
+      const priced = card.querySelector(PRICE);
+      const free = priced ? readPrice(card, [title]) === 'free' : /\bFREE\b/i.test(rest.join('\n'));
+      const status = rest.some(l => /\bOWNED\b/i.test(l)) ? 'owned' : free ? 'free' : 'other';
       // skip labels like "V-Bucks Price", prices, badges when picking the item name
       const junk = l => /^(OWNED|FREE|JAM TRACK|NEW|LEAVING SOON)$/i.test(l) || /v-?bucks|price/i.test(l) || /^[\d.,\s%-]+$/.test(l);
       const si = lines.findIndex(l => /^(OWNED|FREE)$/i.test(l));
       let picked = '';
       for (let j = (si >= 0 ? si : lines.length) - 1; j >= 0; j--) { if (!junk(lines[j])) { picked = lines[j]; break; } }
       const img = card.querySelector('img');
-      const name = picked || (img && img.alt) || a.getAttribute('aria-label') || 'Item';
+      const name = title || picked || (img && img.alt) || a.getAttribute('aria-label') || 'Item';
       const src = img ? (img.currentSrc || img.src || img.getAttribute('data-src') || '') : '';
       const bundle = /\bBUNDLE\b/.test(up) || /bundle/i.test(norm(a.href));
       out.push({ url: a.href.split('#')[0], name, img: src.startsWith('data:') ? '' : src, status, bundle });
@@ -194,6 +264,8 @@
   // points at other slots by index. Objects use "_<keyIndex>" keys. Slow parts of the page
   // (personalised sections etc.) arrive as extra lines "P<id>:[...]" that resolve ["P", id]
   // placeholders; their entries continue the same index space.
+  // Negative indexes are constants (null, undefined, ...), not slots.
+  const TS_CONST = { '-1': undefined, '-2': NaN, '-3': -Infinity, '-4': -0, '-5': null, '-6': Infinity, '-7': undefined };
   function decodeStream(text) {
     const lines = text.split('\n').filter(l => l.trim());
     const table = JSON.parse(lines[0]);
@@ -254,7 +326,10 @@
       throw ctl.signal.aborted ? Object.assign(new Error('request timed out'), { status: 0 }) : e;
     } finally { clearTimeout(timer); }
     let data = null;
-    try { data = decodeStream(text); } catch { /* not a data response */ }
+    try { data = decodeStream(text); } catch (e) {
+      // a SyntaxError just means "not a data response"; anything else is a bug worth seeing
+      if (!(e instanceof SyntaxError)) console.error('[PirateShop] could not decode', url, e);
+    }
     if (!r.ok && !data) throw Object.assign(new Error(`fortnite.com answered HTTP ${r.status}`), { status: r.status });
     return { status: r.status, data };
   }
@@ -296,16 +371,9 @@
   }
 
   // Epic keeps unfinished placeholder offers in the data ("[VIRTUAL]1 x TBD (SID_Placeholder_688) ...");
-  // they can't be bought, so never queue them
-  function isPlaceholder(o) {
-    if (/^(tbd|placeholder)$/i.test(offerName(o))) return true;
-    let hit = false;
-    walk(o, x => {
-      for (const k in x) if (typeof x[k] === 'string' && /SID_Placeholder|\b1 x TBD\b/i.test(x[k])) hit = true;
-      return !hit;
-    });
-    return hit;
-  }
+  // they can't be bought, so never queue them. Go by the display name only: real Jam Tracks have
+  // "sid_placeholder_<n>" as their template id too, and so do the bundles that contain them.
+  const isPlaceholder = o => /^(tbd|placeholder)$|SID_Placeholder|\b1 x TBD\b/i.test(offerName(o));
   const isCard = o => !!offerName(o) && !isPlaceholder(o);
 
   // the same offerId can show up more than once; keep the most complete copy
@@ -317,6 +385,22 @@
       return false;
     });
   }
+
+  // an item page sells one thing: { title, ownershipStatus, urlName, forSale: { offerId, pricing } }
+  function pageOffer(data, url) {
+    const slug = norm(url).split('/').pop();
+    let hit = null;
+    walk(data, o => {
+      if (!hit && o.forSale && isOffer(o.forSale) && (!o.urlName || String(o.urlName).toLowerCase() === slug)) {
+        const { title, assetType, offerMainType, ownershipStatus, tileImage } = o;
+        hit = { title, assetType, offerMainType, ownershipStatus, image: tileImage, ...o.forSale };
+      }
+      return !hit;
+    });
+    return hit;
+  }
+  const readItemPage = async url =>
+    pageOffer((await getData(new URL(url, location.origin).pathname.replace(/\/+$/, '') + '.data')).data, url);
 
   // category ("View All") pages can hold offers the home page only previews
   function categoryPaths(root) {
@@ -359,7 +443,6 @@
 
   // safety net: a card that says FREE on the page but isn't in the shop data (personalised or
   // lazily loaded sections) is looked up through its own item page, which carries its offer
-  const nameKey = n => String(n || '').toLowerCase().replace(/[^a-z0-9]+/g, '');
   async function addMissingCards(offers) {
     if (!isShopHome()) return;
     const known = new Set([...offers.values()].map(o => nameKey(offerName(o))).filter(Boolean));
@@ -374,15 +457,11 @@
     console.log('[PirateShop] FREE cards not in the shop data, reading their pages:', missing.map(c => c.name));
     await pool(missing, 4, () => false, async c => {
       try {
-        const path = new URL(c.url, location.origin).pathname.replace(/\/+$/, '');
-        const found = new Map();
-        collect((await getData(path + '.data')).data, found);
-        const list = [...found.values()].filter(isCard);
-        // the page's own offer is the one with the card's name; bundle pages also list their parts
-        const own = list.find(o => nameKey(offerName(o)) === nameKey(c.name))
-          || (c.bundle && list.find(offerBundle))
-          || (list.length === 1 ? list[0] : null);
-        if (own && !offers.has(own.offerId)) offers.set(own.offerId, own);
+        const own = await readItemPage(c.url);
+        if (!own) return;
+        if (!offerName(own)) own.title = c.name;
+        if (!offerImg(own) && c.img) own.image = [{ md: c.img }];
+        if (isCard(own) && !offers.has(own.offerId)) offers.set(own.offerId, own);
       } catch { /* page unavailable */ }
     });
   }
@@ -482,9 +561,11 @@
     return null;
   };
 
-  function finishItem(key, status, msg) {
+  function finishItem(key, status, msg, why) {
     update(s => {
       const it = s.items[key];
+      if (it && why) it.why = why;
+      if (status === 'claimed') s.paidStreak = 0;
       // it was FREE when scanned, so if it's owned now a bundle we just claimed included it
       if (it && status === 'owned' && s.bundlesClaimed > 0 && !it.bundle) { status = 'bundled'; msg = 'Came with a bundle'; }
       if (it) it.status = status;
@@ -494,6 +575,35 @@
       if (s.stage === 'bundles' && !(s.queue[0] && s.items[s.queue[0]].bundle)) s.stage = 'items';
       addLog(s, `${msg}: ${it ? it.name : key}`);
     });
+  }
+
+  // the item isn't free after all: leave it alone. Several in a row means the token has run out.
+  function refusePaid(key, why) {
+    update(s => {
+      const it = s.items[key];
+      it.status = 'other'; it.why = why;
+      s.queue = s.queue.filter(k => k !== key);
+      s.total = Math.max(0, s.total - 1);
+      s.current = null; s.navTries = 0;
+      if (s.stage === 'bundles' && !(s.queue[0] && s.items[s.queue[0]].bundle)) s.stage = 'items';
+      addLog(s, `Not bought: ${it.name} (${why})`);
+      s.paidStreak = (s.paidStreak || 0) + 1;
+      if (s.paidStreak >= CFG.paidStopAfter) stopWith(s, 'expired');
+    });
+  }
+
+  function stopWith(s, notice) {
+    s.phase = 'stopped'; s.notice = notice; s.current = null;
+    addLog(s, NOTICE_TEXT[notice]);
+  }
+
+  // V-Bucks can only have gone down if something was bought: stop right there
+  async function checkBalance() {
+    const { start } = load().balance;
+    const now = start == null ? null : await getBalance();
+    if (now == null) return;
+    if (now < start) safetyStop(start, now);
+    else update(s => { s.balance.end = now; });
   }
 
   function skipCurrent(msg) {
@@ -531,10 +641,23 @@
     });
   }
 
+  // free only when nothing says otherwise: both the price next to the button and the page's own data
+  // are read; one that says "paid" wins, and if neither gives a price the answer is '' (= don't buy)
+  async function confirmPrice(it, getBtn, names) {
+    const data = readItemPage(it.url).then(o => (!o ? '' : offerFree(o) ? 'free' : 'paid')).catch(() => '');
+    const near = () => { const b = getBtn(); return b ? priceNear(b, names) : ''; };
+    const t0 = Date.now();
+    while (!near() && Date.now() - t0 < CFG.priceTimeout) await sleep(250);
+    const fromData = await data, shown = near();   // read the page last: it may have changed meanwhile
+    return shown === 'paid' || fromData === 'paid' ? 'paid' : shown || fromData;
+  }
+
+  // returns true when something was clicked, so the caller knows to check the V-Bucks balance
   async function claimCurrent() {
     const s0 = load();
     const key = s0.queue[0];
     const stopped = () => load().phase === 'stopped';
+    const signedOut = () => [...document.querySelectorAll('main a[href*="/item-shop/login"]')].some(visible);
     update(s => {
       s.current = key; s.items[key].status = 'claiming';
       const og = document.querySelector('meta[property="og:image"]');
@@ -546,6 +669,7 @@
     let btn = null;
     while (Date.now() - t0 < CFG.itemTimeout) {
       if (stopped()) return;
+      if (signedOut()) { update(s => stopWith(s, 'signin')); return; }
       btn = findButton(CFG.claimTexts);
       if (btn) break;
       if (Date.now() - t0 > CFG.ownedSkipAfter && pageOwned()) return finishItem(key, 'owned', 'Already owned');
@@ -555,11 +679,19 @@
       const seen = buttons().map(b => (b.innerText || '').trim()).filter(Boolean).slice(0, 8).join(' / ');
       return finishItem(key, 'failed', `No purchase button [${seen}]`);
     }
+
+    // 2) never click before the price is known to be zero
+    const h1 = document.querySelector('main h1');
+    const names = [s0.items[key].name, h1 && h1.innerText].filter(Boolean);
+    const price = await confirmPrice(s0.items[key], () => (btn = findButton(CFG.claimTexts)), names);
+    if (stopped()) return;
+    if (price === 'paid') return refusePaid(key, 'costs V-Bucks');
+    if (price !== 'free' || !btn) return finishItem(key, 'failed', 'Skipped for safety', "couldn't confirm that it's free");
     const firstText = btnText(btn);
     btn.click();
     await sleep(CFG.afterClickDelay);
 
-    // 2) click through dialogs (lyrics warning, confirm...) and verify
+    // 3) click through dialogs (lyrics warning, confirm...) and verify
     let clicks = 0, lastAction = Date.now();
     const t1 = Date.now();
     while (Date.now() - t1 < CFG.confirmTimeout) {
@@ -569,16 +701,19 @@
       let conf = (root && findButton(CFG.confirmTexts, root)) || findButton(['continue', 'proceed', 'confirm']);
       if (conf === btn) conf = null;
       if (conf && clicks < 6) {
+        const cost = root && root.contains(conf) ? readPrice(root, names) : priceNear(conf, names);
+        if (cost === 'paid') { refusePaid(key, 'the confirm dialog shows a V-Bucks price'); return true; }
         conf.click(); clicks++; lastAction = Date.now();
         await sleep(CFG.afterClickDelay);
         continue;
       }
-      if (!dlg.length && pageOwned()) return finishItem(key, 'claimed', 'Claimed');
+      if (!dlg.length && pageOwned()) { finishItem(key, 'claimed', 'Claimed'); return true; }
       const btnGone = !document.contains(btn) || !visible(btn) || btnText(btn) !== firstText;
-      if (!dlg.length && btnGone && Date.now() - lastAction > 1500) return finishItem(key, 'claimed', 'Claimed');
+      if (!dlg.length && btnGone && Date.now() - lastAction > 1500) { finishItem(key, 'claimed', 'Claimed'); return true; }
       await sleep(300);
     }
     finishItem(key, 'unverified', 'Could not verify');
+    return true;
   }
 
   async function workerLoop() {
@@ -595,7 +730,7 @@
     }
     update(st => { st.navTries = 0; });
     if (s.phase === 'scanning-categories') await scanCategory();
-    else await claimCurrent();
+    else if (await claimCurrent()) await checkBalance();
     advance();
   }
 
@@ -877,11 +1012,6 @@
     if (s.phase === 'claiming' && s.stage === 'retrying') return 'Retrying failed items';
     return (PHASE_TEXT[s.phase] || s.phase) + (s.mode === 'fast' && ACTIVE.includes(s.phase) ? ' · fast mode' : '');
   }
-  const NOTICE_TEXT = {
-    signin: 'You are not signed in on fortnite.com. Sign in with the account that has the token, then press Run again.',
-    notoken: "This account has no active Pirate Shop Access token, so the shop still costs V-Bucks. Nothing was bought.",
-    safety: 'Safety stop: your V-Bucks balance went down, so claiming was stopped.',
-  };
 
   function render(s) {
     if (!ui) return;
@@ -1168,13 +1298,22 @@
     s.phase = 'scanning'; s.startedAt = Date.now(); s.beat = Date.now();
     addLog(s, 'Scanning the Item Shop…');
     save(s);
+    if (CFG.mode === 'classic') {          // in auto mode the shop data has just turned out to be unreadable
+      const shop = await readShop(false).catch(() => null);
+      const notice = !shop || !shop.offers.length ? '' : !shop.loggedIn ? 'signin' : !tokenActive(shop.offers) ? 'notoken' : '';
+      if (load().phase === 'stopped') return;
+      if (notice) { update(st => stopWith(st, notice)); return; }
+    }
+    const startBal = getBalance();
     const cats = new Set();
     await scrollCollect(
       cards => update(st => mergeItems(st, cards)),
       links => links.forEach(l => { if (norm(l) !== norm(location.href)) cats.add(l); }),
     );
+    const bal = await startBal;
     if (load().phase === 'stopped') return;
     const st = update(x => {
+      x.balance.start = bal;
       x.categories = [...cats]; x.catIndex = 0;
       addLog(x, `Main shop: ${x.order.length} items. ${x.categories.length} "View All" page(s) to scan next.`);
       if (x.categories.length) x.phase = 'scanning-categories';

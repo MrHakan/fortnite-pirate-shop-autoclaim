@@ -8,10 +8,10 @@ A Tampermonkey userscript that claims **every free item in the Fortnite Item Sho
 
 - **Fast mode (new in v3):** reads the shop straight from fortnite.com's own data and claims through the same request the Confirm button sends. A full shop takes seconds, with no item pages and no extra tabs.
 - **Bundles first:** bundles are claimed before anything else (biggest first). The shop is then checked again, and items you already got from a bundle are skipped instead of being claimed one by one.
-- **Never spends V-Bucks:** every claim is sent with an expected price of **0**, so the server refuses anything that isn't actually free. Your V-Bucks balance is checked before, between and after the run, and the run stops if it ever goes down.
+- **Built not to spend V-Bucks:** in fast mode every claim is sent with an expected price of **0**, so the server refuses anything that isn't actually free. In classic mode an item is only bought when its own page says it's free; if the price can't be read, the item is skipped. In both modes the run stops if your V-Bucks balance goes down.
 - **Account checks:** tells you when you're signed out or the account has no active Pirate Shop Access token, and buys nothing.
 - **Full shop coverage:** includes personalised sections such as **Curated Picks**; any card that shows **FREE** on the page but is missing from the shop data is looked up through its own item page. Items you already own are skipped.
-- **Classic mode fallback:** if the shop data can't be read, the script switches to the old behaviour automatically: it opens each item in a background worker tab and clicks Purchase (bundles first there too), handling the lyrics warning and never pressing Cancel, Gift, Wishlist or Buy V-Bucks.
+- **Classic mode fallback:** if the shop data can't be read, the script switches to the old behaviour automatically: it opens each item in a background worker tab and clicks Purchase (bundles first there too), handling the lyrics warning and never pressing Cancel, Gift, Wishlist or Buy V-Bucks. It stops by itself when you're signed out or when items start costing V-Bucks because the token has run out.
 - **Live dashboard:**
   - centered glass panel with the page blurred behind it
   - animated `0 / N ITEMS CLAIMED` counter and progress bar
@@ -51,10 +51,24 @@ Settings are at the top of the script (`CFG`):
 | `claimRetries` | `4` | Fast mode: attempts per item when the server is busy or rate-limits. |
 | `fastViewAll` | `false` | Fast mode: also read the **VIEW ALL** pages. The Item Shop home data normally lists every offer already. |
 | `workerTabActive` | `false` | Classic mode: open the worker tab in the foreground. Turn this on if the background tab stalls. |
+| `priceTimeout` | `4000` | Classic mode: how long to wait for an item page to show its price (ms). No readable price means the item is not bought. |
+| `paidStopAfter` | `3` | Classic mode: stop when this many items in a row turn out to cost V-Bucks. |
 | `scanStep` / `scanDelay` | `1.5` / `220` | Scan speed. Lower the step or raise the delay if items are missed. |
 | `claimTexts` / `confirmTexts` | … | Button labels the script will click. |
 | `blockTexts` | … | Buttons the script will never click. |
 | `tickSound` | `true` | Default for the per-item blip; the dashboard toggle overrides it. |
+
+## Development
+
+The script is a single file with no build step. The tests run it in Chromium against a small stand-in for the Item Shop (`test/shop.js`), so no Epic account is needed:
+
+```bash
+npm install
+npx playwright install chromium
+npm test
+```
+
+Installed copies update themselves from `main`, so whatever is pushed there with a higher `@version` reaches every user.
 
 ## Disclaimer
 
