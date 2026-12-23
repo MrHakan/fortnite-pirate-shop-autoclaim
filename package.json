@@ -1,0 +1,12 @@
+{
+  "name": "fortnite-pirate-shop-autoclaim",
+  "private": true,
+  "description": "Tests for the Pirate Shop Auto-Claim userscript",
+  "license": "MIT",
+  "scripts": {
+    "test": "node --test test/claim.test.js"
+  },
+  "devDependencies": {
+    "playwright": "1.63.0"
+  }
+}
